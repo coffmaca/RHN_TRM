@@ -9,7 +9,7 @@ from pydantic import BaseModel
 import random
 from models.common import trunc_normal_init_
 from models.layers import (
-    rms_norm, LinearSwish, SwiGLU, MoESwiGLU, Attention, RotaryEmbedding, CosSin, CastedEmbedding, CastedLinear
+    rms_norm, SwiGLU, MoESwiGLU, Attention, RotaryEmbedding, CosSin, CastedEmbedding, CastedLinear
 )
 from models.sparse_embedding import CastedSparseEmbedding
 
@@ -60,10 +60,16 @@ class TinyRecursiveReasoningModel_ACTV1Config(BaseModel):
 
     forward_dtype: str = "bfloat16"
 
-    # Alexia: added
-    mlp_t: bool = False  # use mlp on L instead of transformer
-    puzzle_emb_len: int = 16  # if non-zero, its specified to this value
-    no_ACT_continue: bool = True  # No continue ACT loss, only use the sigmoid of the halt which makes much more sense
+    mlp_t: bool = False
+    puzzle_emb_len: int = 16
+    no_ACT_continue: bool = True
+
+    # Unified Causal Decoder config
+    causal: bool = True
+    pad_token_id: int = 0
+    bos_token_id: int = 1
+    eos_token_id: int = 2
+    halt_acc_threshold: float = 1.0
 
     # Mixture of Experts (MoE) Configuration
     use_moe: bool = False
@@ -82,14 +88,6 @@ class TinyRecursiveReasoningModel_ACTV1Config(BaseModel):
     moe_apply_to_mlp_t: bool = False
     moe_lock_gate_weights: bool = True
     moe_route_on_H_step: bool = False
-
-    # Autoregressive Decoder config (for generative / chat / coding benchmarks)
-    use_ar_decoder: bool = False
-    ar_decoder_layers: int = 2
-    pad_token_id: int = 0
-    bos_token_id: int = 1
-    eos_token_id: int = 2
-    halt_acc_threshold: float = 1.0  # 1.0 = exact sequence match; <1.0 = token accuracy threshold for Q-halt
 
 
 class TinyRecursiveReasoningModel_ACTV1Block(nn.Module):
@@ -131,7 +129,7 @@ class TinyRecursiveReasoningModel_ACTV1Block(nn.Module):
                 head_dim=config.hidden_size // config.num_heads,
                 num_heads=config.num_heads,
                 num_key_value_heads=config.num_heads,
-                causal=False,
+                causal=config.causal,
             )
 
         if self.config.use_moe:
@@ -247,183 +245,6 @@ class TinyRecursiveReasoningModel_ACTV1ReasoningModule(nn.Module):
         return hidden_states
 
 
-class CrossAttention(nn.Module):
-    """Multi-head Cross-Attention projecting queries from decoder states and keys/values from halted z_H."""
-    def __init__(self, hidden_size: int, num_heads: int) -> None:
-        super().__init__()
-        self.hidden_size = hidden_size
-        self.num_heads = num_heads
-        self.head_dim = hidden_size // num_heads
-
-        self.q_proj = CastedLinear(hidden_size, hidden_size, bias=False)
-        self.k_proj = CastedLinear(hidden_size, hidden_size, bias=False)
-        self.v_proj = CastedLinear(hidden_size, hidden_size, bias=False)
-        self.o_proj = CastedLinear(hidden_size, hidden_size, bias=False)
-
-    def forward(self, hidden_states: torch.Tensor, memory: torch.Tensor) -> torch.Tensor:
-        B, T_tgt, D = hidden_states.shape
-        T_mem = memory.shape[1]
-
-        q = self.q_proj(hidden_states).view(B, T_tgt, self.num_heads, self.head_dim).transpose(1, 2)
-        k = self.k_proj(memory).view(B, T_mem, self.num_heads, self.head_dim).transpose(1, 2)
-        v = self.v_proj(memory).view(B, T_mem, self.num_heads, self.head_dim).transpose(1, 2)
-
-        attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=False)
-        attn_out = attn_out.transpose(1, 2).contiguous().view(B, T_tgt, D)
-        return self.o_proj(attn_out)
-
-
-class AutoregressiveDecoderBlock(nn.Module):
-    """Causal Self-Attention + Cross-Attention to z_H + SwiGLU MLP with RMS Post-Norm."""
-    def __init__(self, config: TinyRecursiveReasoningModel_ACTV1Config) -> None:
-        super().__init__()
-        self.self_attn = Attention(
-            hidden_size=config.hidden_size,
-            head_dim=config.hidden_size // config.num_heads,
-            num_heads=config.num_heads,
-            num_key_value_heads=config.num_heads,
-            causal=True,
-        )
-        self.cross_attn = CrossAttention(
-            hidden_size=config.hidden_size,
-            num_heads=config.num_heads,
-        )
-        self.mlp = SwiGLU(
-            hidden_size=config.hidden_size,
-            expansion=config.expansion,
-        )
-        self.norm_eps = config.rms_norm_eps
-
-    def forward(self, cos_sin: CosSin, hidden_states: torch.Tensor, memory: torch.Tensor) -> torch.Tensor:
-        hidden_states = rms_norm(
-            hidden_states + self.self_attn(cos_sin=cos_sin, hidden_states=hidden_states),
-            variance_epsilon=self.norm_eps,
-        )
-        hidden_states = rms_norm(
-            hidden_states + self.cross_attn(hidden_states=hidden_states, memory=memory),
-            variance_epsilon=self.norm_eps,
-        )
-        hidden_states = rms_norm(
-            hidden_states + self.mlp(hidden_states),
-            variance_epsilon=self.norm_eps,
-        )
-        return hidden_states
-
-
-class AutoregressiveDecoderHead(nn.Module):
-    """
-    Translates the TRM's latent solution state z_H into output tokens.
-    - Uses parallel causal teacher forcing during training.
-    - Uses greedy token-by-token autoregressive generation on halted evaluation steps.
-    """
-    def __init__(
-        self,
-        config: TinyRecursiveReasoningModel_ACTV1Config,
-        shared_embed_tokens: CastedEmbedding,
-        shared_lm_head: CastedLinear,
-    ) -> None:
-        super().__init__()
-        self.config = config
-        self.forward_dtype = getattr(torch, self.config.forward_dtype)
-        self.embed_scale = math.sqrt(self.config.hidden_size)
-        embed_init_std = 1.0 / self.embed_scale
-
-        # Share token embeddings and output projection with the TRM inner model
-        self.embed_tokens = shared_embed_tokens
-        self.lm_head = shared_lm_head
-
-        if self.config.pos_encodings == "rope":
-            self.rotary_emb = RotaryEmbedding(
-                dim=self.config.hidden_size // self.config.num_heads,
-                max_position_embeddings=self.config.seq_len,
-                base=self.config.rope_theta,
-            )
-        elif self.config.pos_encodings == "learned":
-            self.embed_pos = CastedEmbedding(
-                self.config.seq_len,
-                self.config.hidden_size,
-                init_std=embed_init_std,
-                cast_to=self.forward_dtype,
-            )
-
-        self.layers = nn.ModuleList(
-            [AutoregressiveDecoderBlock(self.config) for _ in range(self.config.ar_decoder_layers)]
-        )
-
-    def _slice_cos_sin(self, seq_len: int) -> CosSin:
-        if not hasattr(self, "rotary_emb"):
-            return None
-        cos, sin = self.rotary_emb()
-        return cos[:seq_len], sin[:seq_len]
-
-    def _embed_decoder_inputs(self, input_ids: torch.Tensor) -> torch.Tensor:
-        T = input_ids.shape[1]
-        embedding = self.embed_tokens(input_ids.to(torch.int32))
-        if self.config.pos_encodings == "learned":
-            pos_weight = self.embed_pos.embedding_weight[:T].to(self.forward_dtype)
-            embedding = 0.707106781 * (embedding + pos_weight)
-        return self.embed_scale * embedding
-
-    def _decode_hidden(self, decoder_input_ids: torch.Tensor, z_H_memory: torch.Tensor) -> torch.Tensor:
-        T = decoder_input_ids.shape[1]
-        cos_sin = self._slice_cos_sin(T)
-        hidden_states = self._embed_decoder_inputs(decoder_input_ids)
-        for layer in self.layers:
-            hidden_states = layer(cos_sin=cos_sin, hidden_states=hidden_states, memory=z_H_memory)
-        return hidden_states
-
-    def forward_teacher_forcing(self, z_H_memory: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        """
-        Single-pass parallel causal teacher forcing for training.
-        Shifts labels right by prepending bos_token_id and replacing IGNORE_LABEL_ID (-100) with pad_token_id.
-        """
-        B, T = labels.shape
-        clean_labels = torch.where(labels == IGNORE_LABEL_ID, self.config.pad_token_id, labels)
-        bos_col = torch.full((B, 1), self.config.bos_token_id, dtype=clean_labels.dtype, device=labels.device)
-        decoder_input_ids = torch.cat([bos_col, clean_labels[:, :-1]], dim=1)
-
-        dec_hidden = self._decode_hidden(decoder_input_ids, z_H_memory)
-        return self.lm_head(dec_hidden)
-
-    @torch.no_grad()
-    def generate(self, z_H_memory: torch.Tensor, max_len: int) -> torch.Tensor:
-        """
-        Free-running autoregressive greedy decoding for evaluation once ACT halts.
-        Returns step-wise logits of shape [B, max_len, vocab_size] whose argmax is the generated token sequence.
-        """
-        B = z_H_memory.shape[0]
-        device = z_H_memory.device
-
-        decoder_input_ids = torch.full((B, 1), self.config.bos_token_id, dtype=torch.int32, device=device)
-        step_logits_list: List[torch.Tensor] = []
-        finished = torch.zeros(B, dtype=torch.bool, device=device)
-
-        for _step in range(max_len):
-            dec_hidden = self._decode_hidden(decoder_input_ids, z_H_memory)
-            next_token_logits = self.lm_head(dec_hidden[:, -1:, :])  # [B, 1, vocab_size]
-            step_logits_list.append(next_token_logits)
-
-            next_token = next_token_logits.argmax(dim=-1).to(torch.int32)  # [B, 1]
-            decoder_input_ids = torch.cat([decoder_input_ids, next_token], dim=1)
-
-            finished = finished | (next_token.squeeze(-1) == self.config.eos_token_id)
-            if bool(finished.all()):
-                # Pad remaining steps with logits peaking at pad_token_id so output length matches labels
-                remaining = max_len - (_step + 1)
-                if remaining > 0:
-                    pad_logit = torch.full(
-                        (B, remaining, self.config.vocab_size),
-                        -10.0,
-                        dtype=next_token_logits.dtype,
-                        device=device,
-                    )
-                    pad_logit[:, :, self.config.pad_token_id] = 10.0
-                    step_logits_list.append(pad_logit)
-                break
-
-        return torch.cat(step_logits_list, dim=1)
-
-
 class TinyRecursiveReasoningModel_ACTV1_Inner(nn.Module):
     def __init__(self, config: TinyRecursiveReasoningModel_ACTV1Config) -> None:
         super().__init__()
@@ -448,23 +269,14 @@ class TinyRecursiveReasoningModel_ACTV1_Inner(nn.Module):
         # LM Blocks
         if self.config.pos_encodings == "rope":
             self.rotary_emb = RotaryEmbedding(dim=self.config.hidden_size // self.config.num_heads,
-                                              max_position_embeddings=self.config.seq_len + self.puzzle_emb_len,
+                                              max_position_embeddings=self.config.seq_len * 2 + self.puzzle_emb_len,
                                               base=self.config.rope_theta)
         elif self.config.pos_encodings == "learned":
-            self.embed_pos = CastedEmbedding(self.config.seq_len + self.puzzle_emb_len, self.config.hidden_size, init_std=embed_init_std, cast_to=self.forward_dtype)
-        else:
-            pass
+            self.embed_pos = CastedEmbedding(self.config.seq_len * 2 + self.puzzle_emb_len, self.config.hidden_size, init_std=embed_init_std, cast_to=self.forward_dtype)
 
-        # Reasoning Layers
-        self.L_level = TinyRecursiveReasoningModel_ACTV1ReasoningModule(layers=[TinyRecursiveReasoningModel_ACTV1Block(self.config) for _i in range(self.config.L_layers)])
-
-        # Optional Autoregressive Output Head
-        if self.config.use_ar_decoder:
-            self.ar_decoder = AutoregressiveDecoderHead(
-                config=self.config,
-                shared_embed_tokens=self.embed_tokens,
-                shared_lm_head=self.lm_head,
-            )
+        self.L_level = TinyRecursiveReasoningModel_ACTV1ReasoningModule(
+            layers=[TinyRecursiveReasoningModel_ACTV1Block(self.config) for _i in range(self.config.L_layers)]
+        )
 
         # Initial states
         self.H_init = nn.Buffer(trunc_normal_init_(torch.empty(self.config.hidden_size, dtype=self.forward_dtype), std=1), persistent=True)
@@ -492,16 +304,18 @@ class TinyRecursiveReasoningModel_ACTV1_Inner(nn.Module):
 
         # Position embeddings
         if self.config.pos_encodings == "learned":
-            # scale by 1/sqrt(2) to maintain forward variance
-            embedding = 0.707106781 * (embedding + self.embed_pos.embedding_weight.to(self.forward_dtype))
+            pos_weight = self.embed_pos.embedding_weight[:embedding.shape[1]].to(self.forward_dtype)
+            embedding = 0.707106781 * (embedding + pos_weight)
 
         # Scale
         return self.embed_scale * embedding
 
-    def empty_carry(self, batch_size: int):
+    def empty_carry(self, batch_size: int, seq_len: int = None):
+        if seq_len is None:
+            seq_len = self.config.seq_len
         return TinyRecursiveReasoningModel_ACTV1InnerCarry(
-            z_H=torch.empty(batch_size, self.config.seq_len + self.puzzle_emb_len, self.config.hidden_size, dtype=self.forward_dtype),
-            z_L=torch.empty(batch_size, self.config.seq_len + self.puzzle_emb_len, self.config.hidden_size, dtype=self.forward_dtype),
+            z_H=torch.empty(batch_size, seq_len + self.puzzle_emb_len, self.config.hidden_size, dtype=self.forward_dtype, device="cuda"),
+            z_L=torch.empty(batch_size, seq_len + self.puzzle_emb_len, self.config.hidden_size, dtype=self.forward_dtype, device="cuda"),
         )
         
     def reset_carry(self, reset_flag: torch.Tensor, carry: TinyRecursiveReasoningModel_ACTV1InnerCarry):
@@ -525,9 +339,12 @@ class TinyRecursiveReasoningModel_ACTV1_Inner(nn.Module):
         Tuple[torch.Tensor, torch.Tensor],
         Dict[str, torch.Tensor],
     ]:
-        seq_info = dict(
-            cos_sin=self.rotary_emb() if hasattr(self, "rotary_emb") else None,
-        )
+        seq_len = batch["inputs"].shape[1] + self.puzzle_emb_len
+        if hasattr(self, "rotary_emb"):
+            cos, sin = self.rotary_emb()
+            seq_info = dict(cos_sin=(cos[:seq_len], sin[:seq_len]))
+        else:
+            seq_info = dict(cos_sin=None)
 
         # Input encoding
         input_embeddings = self._input_embeddings(batch["inputs"], batch["puzzle_identifiers"])
@@ -617,10 +434,10 @@ class TinyRecursiveReasoningModel_ACTV1_Inner(nn.Module):
                 cycle_start_z_L = z_L.detach()
                 for _L_step in range(self.config.L_cycles):
                     z_L = self.L_level(
-                        z_L,
-                        z_H + input_embeddings,
+                        hidden_states=z_L,
+                        input_injection=z_H + input_embeddings,
                         update_moe_routing=(_L_step == 0),
-                        **seq_info,
+                        cos_sin=seq_info["cos_sin"],
                     )
                     record_zL_step(z_L, _L_step)
 
@@ -628,10 +445,10 @@ class TinyRecursiveReasoningModel_ACTV1_Inner(nn.Module):
                 zL_H_window_count += 1
 
                 z_H = self.L_level(
-                    z_H,
-                    z_L,
+                    hidden_states=z_H,
+                    input_injection=z_L,
                     update_moe_routing=self.config.moe_route_on_H_step,
-                    **seq_info,
+                    cos_sin=seq_info["cos_sin"],
                 )
                 record_zH_step(z_H)
 
@@ -639,10 +456,10 @@ class TinyRecursiveReasoningModel_ACTV1_Inner(nn.Module):
         cycle_start_z_L = z_L.detach()
         for _L_step in range(self.config.L_cycles):
             z_L = self.L_level(
-                z_L,
-                z_H + input_embeddings,
+                hidden_states=z_L,
+                input_injection=z_H + input_embeddings,
                 update_moe_routing=(_L_step == 0),
-                **seq_info,
+                cos_sin=seq_info["cos_sin"],
             )
             record_zL_step(z_L, _L_step)
 
@@ -651,10 +468,10 @@ class TinyRecursiveReasoningModel_ACTV1_Inner(nn.Module):
             zL_H_window_count += 1
 
         z_H = self.L_level(
-            z_H,
-            z_L,
+            hidden_states=z_H,
+            input_injection=z_L,
             update_moe_routing=self.config.moe_route_on_H_step,
-            **seq_info,
+            cos_sin=seq_info["cos_sin"],
         )
         record_zH_step(z_H)
 
@@ -681,15 +498,10 @@ class TinyRecursiveReasoningModel_ACTV1_Inner(nn.Module):
         new_carry = TinyRecursiveReasoningModel_ACTV1InnerCarry(z_H=z_H.detach(), z_L=z_L.detach())  # New carry no grad
         z_H_seq = z_H[:, self.puzzle_emb_len:]
 
-        if self.config.use_ar_decoder:
-            if self.training or not run_ar_generate:
-                output = self.ar_decoder.forward_teacher_forcing(z_H_seq, batch["labels"])
-            else:
-                output = self.ar_decoder.generate(z_H_seq, max_len=batch["labels"].shape[1])
-        else:
-            output = self.lm_head(z_H_seq)
+        # Project directly from unified z_H_seq representation
+        output = self.lm_head(z_H_seq)
+        q_logits = self.q_head(z_H[:, 0]).to(torch.float32)
 
-        q_logits = self.q_head(z_H[:, 0]).to(torch.float32)  # Q-head; uses the first puzzle_emb position
         return new_carry, output, (q_logits[..., 0], q_logits[..., 1]), telemetry_metrics
 
 
@@ -706,15 +518,40 @@ class TinyRecursiveReasoningModel_ACTV1(nn.Module):
         return self.inner.puzzle_emb
 
     def initial_carry(self, batch: Dict[str, torch.Tensor]):
-        batch_size = batch["inputs"].shape[0]
+        B = batch["inputs"].shape[0]
+        device = batch["inputs"].device
+        prompt_len = batch["inputs"].shape[1]
+
+        # Construct causal inputs/labels once for teacher forcing
+        if self.config.causal and "labels" in batch and batch["labels"].shape[1] > 0:
+            clean_labels = torch.where(batch["labels"] == IGNORE_LABEL_ID, self.config.pad_token_id, batch["labels"])
+            bos_col = torch.full((B, 1), self.config.bos_token_id, dtype=clean_labels.dtype, device=device)
+            decoder_inputs = torch.cat([bos_col, clean_labels[:, :-1]], dim=1)
+
+            causal_inputs = torch.cat([batch["inputs"], decoder_inputs], dim=1)
+            causal_puz = batch["puzzle_identifiers"]  # 1D tensor [B], remains unchanged
+
+            ignore_col = torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=batch["labels"].dtype, device=device)
+            causal_labels = torch.cat([ignore_col, batch["labels"]], dim=1)
+        else:
+            causal_inputs = batch["inputs"]
+            causal_puz = batch["puzzle_identifiers"]
+            causal_labels = batch.get("labels", torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=torch.long, device=device))
+
+        current_data = {
+            "inputs": causal_inputs,
+            "puzzle_identifiers": causal_puz,
+            "labels": causal_labels,
+            "original_inputs": batch["inputs"],
+            "original_puz": batch["puzzle_identifiers"],
+            "original_labels": batch.get("labels", causal_labels)
+        }
 
         return TinyRecursiveReasoningModel_ACTV1Carry(
-            inner_carry=self.inner.empty_carry(batch_size),  # Empty is expected, it will be reset in first pass as all sequences are halted.
-            
-            steps=torch.zeros((batch_size, ), dtype=torch.int32),
-            halted=torch.ones((batch_size, ), dtype=torch.bool),  # Default to halted
-            
-            current_data={k: torch.empty_like(v) for k, v in batch.items()}
+            inner_carry=self.inner.empty_carry(B, causal_inputs.shape[1]),
+            steps=torch.zeros((B, ), dtype=torch.int32, device=device),
+            halted=torch.ones((B, ), dtype=torch.bool, device=device),
+            current_data=current_data
         )
         
     def forward(
@@ -723,26 +560,89 @@ class TinyRecursiveReasoningModel_ACTV1(nn.Module):
         batch: Dict[str, torch.Tensor],
     ) -> Tuple[TinyRecursiveReasoningModel_ACTV1Carry, Dict[str, torch.Tensor]]:
 
-        # Update data, carry (removing halted sequences)
-        new_inner_carry = self.inner.reset_carry(carry.halted, carry.inner_carry)
+        B = batch["inputs"].shape[0]
+        device = batch["inputs"].device
+        prompt_len = batch["inputs"].shape[1]
         
-        new_steps = torch.where(carry.halted, 0, carry.steps)
+        # Ensure fresh batch follows causal formatting for continuous batching
+        if self.config.causal and "labels" in batch and batch["labels"].shape[1] > 0:
+            clean_labels = torch.where(batch["labels"] == IGNORE_LABEL_ID, self.config.pad_token_id, batch["labels"])
+            bos_col = torch.full((B, 1), self.config.bos_token_id, dtype=clean_labels.dtype, device=device)
+            decoder_inputs = torch.cat([bos_col, clean_labels[:, :-1]], dim=1)
+
+            formatted_batch = {
+                "inputs": torch.cat([batch["inputs"], decoder_inputs], dim=1),
+                "puzzle_identifiers": batch["puzzle_identifiers"],  # 1D tensor [B], remains unchanged
+                "labels": torch.cat([torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=batch["labels"].dtype, device=device), batch["labels"]], dim=1),
+                "original_inputs": batch["inputs"],
+                "original_puz": batch["puzzle_identifiers"],
+                "original_labels": batch["labels"]
+            }
+        else:
+            formatted_batch = {
+                "inputs": batch["inputs"],
+                "puzzle_identifiers": batch["puzzle_identifiers"],
+                "labels": batch.get("labels", torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=torch.long, device=device)),
+                "original_inputs": batch["inputs"],
+                "original_puz": batch["puzzle_identifiers"],
+                "original_labels": batch.get("labels", torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=torch.long, device=device))
+            }
 
         new_current_data = {
-            k: torch.where(carry.halted.view((-1,) + (1,) * (batch[k].ndim - 1)), batch[k], v)
+            k: torch.where(carry.halted.view((-1,) + (1,) * (formatted_batch[k].ndim - 1)), formatted_batch[k], v)
             for k, v in carry.current_data.items()
         }
 
-        # During evaluation, only run free-running autoregressive generation on the final (halting) step
-        will_be_last_step = (new_steps + 1) >= self.config.halt_max_steps
-        run_ar_generate = (not self.training) and bool(will_be_last_step.any())
+        new_inner_carry = self.inner.reset_carry(carry.halted, carry.inner_carry)
+        new_steps = torch.where(carry.halted, 0, carry.steps)
 
-        # Forward inner model
-        new_inner_carry, logits, (q_halt_logits, q_continue_logits), telemetry_metrics = self.inner(
-            new_inner_carry,
-            new_current_data,
-            run_ar_generate=run_ar_generate,
-        )
+        will_be_last_step = (new_steps + 1) >= self.config.halt_max_steps
+        run_ar_generate = (not self.training) and bool(will_be_last_step.any()) and self.config.causal
+
+        if run_ar_generate:
+            # Iterative Autoregressive Generation using the Unified Decoder
+            max_resp_len = formatted_batch["original_labels"].shape[1]
+            current_inputs = formatted_batch["original_inputs"]
+            current_puz = formatted_batch["original_puz"]
+
+            gen_logits_list = []
+            finished = torch.zeros(B, dtype=torch.bool, device=device)
+
+            for _step in range(max_resp_len):
+                temp_carry = self.inner.empty_carry(B, current_inputs.shape[1])
+                temp_batch = {"inputs": current_inputs, "puzzle_identifiers": current_puz}
+
+                # Single macro step processes the current causal sequence
+                _, step_logits, _, _ = self.inner(temp_carry, temp_batch, run_ar_generate=False)
+
+                next_token_logits = step_logits[:, -1:, :]
+                gen_logits_list.append(next_token_logits)
+
+                next_token = next_token_logits.argmax(dim=-1).to(torch.int32)
+                current_inputs = torch.cat([current_inputs, next_token], dim=1)
+                # puzzle_identifiers remains unmodified for the next step
+
+                finished = finished | (next_token.squeeze(-1) == self.config.eos_token_id)
+                if finished.all():
+                    remaining = max_resp_len - (_step + 1)
+                    if remaining > 0:
+                        pad_logit = torch.full((B, remaining, self.config.vocab_size), -10.0, dtype=next_token_logits.dtype, device=device)
+                        pad_logit[:, :, self.config.pad_token_id] = 10.0
+                        gen_logits_list.append(pad_logit)
+                    break
+
+            resp_logits = torch.cat(gen_logits_list, dim=1)
+            dummy_prompt_logits = torch.zeros((B, prompt_len, self.config.vocab_size), dtype=resp_logits.dtype, device=device)
+            logits = torch.cat([dummy_prompt_logits, resp_logits], dim=1)
+
+            # Execute one unrolled pass for matching telemetry metrics
+            new_inner_carry, _, (q_halt_logits, q_continue_logits), telemetry_metrics = self.inner(
+                new_inner_carry, new_current_data, run_ar_generate=False
+            )
+        else:
+            new_inner_carry, logits, (q_halt_logits, q_continue_logits), telemetry_metrics = self.inner(
+                new_inner_carry, new_current_data, run_ar_generate=False
+            )
 
         outputs = {
             "logits": logits,
@@ -754,10 +654,7 @@ class TinyRecursiveReasoningModel_ACTV1(nn.Module):
         if self.config.use_moe:
             balance_loss, z_loss, max_load, switch_rate = self.inner.L_level.collect_moe_metrics(logits.device)
             batch_scale = float(logits.shape[0])
-            outputs["moe_aux_loss"] = batch_scale * (
-                self.config.moe_aux_loss_coef * balance_loss +
-                self.config.moe_z_loss_coef * z_loss
-            )
+            outputs["moe_aux_loss"] = batch_scale * (self.config.moe_aux_loss_coef * balance_loss + self.config.moe_z_loss_coef * z_loss)
             outputs["moe_balance_loss"] = (batch_scale * balance_loss).detach()
             outputs["moe_z_loss"] = (batch_scale * z_loss).detach()
             outputs["moe_max_expert_load"] = max_load.detach()
@@ -789,8 +686,7 @@ class TinyRecursiveReasoningModel_ACTV1(nn.Module):
                 halted = halted & (new_steps >= min_halt_steps)
 
                 if not self.config.no_ACT_continue:
-                    # Compute target Q
-                    _, _, (next_q_halt_logits, next_q_continue_logits), _ = self.inner(new_inner_carry, new_current_data)
+                    _, _, (next_q_halt_logits, next_q_continue_logits), _ = self.inner(new_inner_carry, new_current_data, run_ar_generate=False)
                     outputs["target_q_continue"] = torch.sigmoid(
                         torch.where(is_last_step, next_q_halt_logits, torch.maximum(next_q_halt_logits, next_q_continue_logits))
                     )
