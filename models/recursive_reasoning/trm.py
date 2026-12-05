@@ -64,12 +64,13 @@ class TinyRecursiveReasoningModel_ACTV1Config(BaseModel):
     puzzle_emb_len: int = 16
     no_ACT_continue: bool = True
 
-    # Unified Causal Decoder config
-    causal: bool = True
+    # Unified NAR Canvas Config
+    causal: bool = False
     pad_token_id: int = 0
     bos_token_id: int = 1
     eos_token_id: int = 2
-    halt_acc_threshold: float = 1.0
+    mask_token_id: int = 3
+    halt_acc_threshold: float = 1.0  # Reset to 1.0/strict match since we evaluate the whole sequence at once now
 
     # Mixture of Experts (MoE) Configuration
     use_moe: bool = False
@@ -522,33 +523,16 @@ class TinyRecursiveReasoningModel_ACTV1(nn.Module):
         device = batch["inputs"].device
         prompt_len = batch["inputs"].shape[1]
 
-        # Construct causal inputs/labels once for teacher forcing
-        if self.config.causal and "labels" in batch and batch["labels"].shape[1] > 0:
-            clean_labels = torch.where(batch["labels"] == IGNORE_LABEL_ID, self.config.pad_token_id, batch["labels"])
-            bos_col = torch.full((B, 1), self.config.bos_token_id, dtype=clean_labels.dtype, device=device)
-            decoder_inputs = torch.cat([bos_col, clean_labels[:, :-1]], dim=1)
-
-            causal_inputs = torch.cat([batch["inputs"], decoder_inputs], dim=1)
-            causal_puz = batch["puzzle_identifiers"]  # 1D tensor [B], remains unchanged
-
-            ignore_col = torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=batch["labels"].dtype, device=device)
-            causal_labels = torch.cat([ignore_col, batch["labels"]], dim=1)
-        else:
-            causal_inputs = batch["inputs"]
-            causal_puz = batch["puzzle_identifiers"]
-            causal_labels = batch.get("labels", torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=torch.long, device=device))
-
+        # In NAR Canvas generation, the input is already exactly what we need (Prompt + Masks)
+        # and the labels are exactly what we need (-100 for Prompt, target tokens for Masks).
         current_data = {
-            "inputs": causal_inputs,
-            "puzzle_identifiers": causal_puz,
-            "labels": causal_labels,
-            "original_inputs": batch["inputs"],
-            "original_puz": batch["puzzle_identifiers"],
-            "original_labels": batch.get("labels", causal_labels)
+            "inputs": batch["inputs"],
+            "puzzle_identifiers": batch["puzzle_identifiers"],
+            "labels": batch.get("labels", torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=torch.long, device=device))
         }
 
         return TinyRecursiveReasoningModel_ACTV1Carry(
-            inner_carry=self.inner.empty_carry(B, causal_inputs.shape[1]),
+            inner_carry=self.inner.empty_carry(B, batch["inputs"].shape[1]),
             steps=torch.zeros((B, ), dtype=torch.int32, device=device),
             halted=torch.ones((B, ), dtype=torch.bool, device=device),
             current_data=current_data
@@ -559,90 +543,20 @@ class TinyRecursiveReasoningModel_ACTV1(nn.Module):
         carry: TinyRecursiveReasoningModel_ACTV1Carry,
         batch: Dict[str, torch.Tensor],
     ) -> Tuple[TinyRecursiveReasoningModel_ACTV1Carry, Dict[str, torch.Tensor]]:
-
-        B = batch["inputs"].shape[0]
-        device = batch["inputs"].device
-        prompt_len = batch["inputs"].shape[1]
         
-        # Ensure fresh batch follows causal formatting for continuous batching
-        if self.config.causal and "labels" in batch and batch["labels"].shape[1] > 0:
-            clean_labels = torch.where(batch["labels"] == IGNORE_LABEL_ID, self.config.pad_token_id, batch["labels"])
-            bos_col = torch.full((B, 1), self.config.bos_token_id, dtype=clean_labels.dtype, device=device)
-            decoder_inputs = torch.cat([bos_col, clean_labels[:, :-1]], dim=1)
-
-            formatted_batch = {
-                "inputs": torch.cat([batch["inputs"], decoder_inputs], dim=1),
-                "puzzle_identifiers": batch["puzzle_identifiers"],  # 1D tensor [B], remains unchanged
-                "labels": torch.cat([torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=batch["labels"].dtype, device=device), batch["labels"]], dim=1),
-                "original_inputs": batch["inputs"],
-                "original_puz": batch["puzzle_identifiers"],
-                "original_labels": batch["labels"]
-            }
-        else:
-            formatted_batch = {
-                "inputs": batch["inputs"],
-                "puzzle_identifiers": batch["puzzle_identifiers"],
-                "labels": batch.get("labels", torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=torch.long, device=device)),
-                "original_inputs": batch["inputs"],
-                "original_puz": batch["puzzle_identifiers"],
-                "original_labels": batch.get("labels", torch.full((B, prompt_len), IGNORE_LABEL_ID, dtype=torch.long, device=device))
-            }
-
+        # Apply the continuous batching swap
         new_current_data = {
-            k: torch.where(carry.halted.view((-1,) + (1,) * (formatted_batch[k].ndim - 1)), formatted_batch[k], v)
+            k: torch.where(carry.halted.view((-1,) + (1,) * (batch[k].ndim - 1)), batch[k], v)
             for k, v in carry.current_data.items()
         }
 
         new_inner_carry = self.inner.reset_carry(carry.halted, carry.inner_carry)
         new_steps = torch.where(carry.halted, 0, carry.steps)
 
-        will_be_last_step = (new_steps + 1) >= self.config.halt_max_steps
-        run_ar_generate = (not self.training) and bool(will_be_last_step.any()) and self.config.causal
-
-        if run_ar_generate:
-            # Iterative Autoregressive Generation using the Unified Decoder
-            max_resp_len = formatted_batch["original_labels"].shape[1]
-            current_inputs = formatted_batch["original_inputs"]
-            current_puz = formatted_batch["original_puz"]
-
-            gen_logits_list = []
-            finished = torch.zeros(B, dtype=torch.bool, device=device)
-
-            for _step in range(max_resp_len):
-                temp_carry = self.inner.empty_carry(B, current_inputs.shape[1])
-                temp_batch = {"inputs": current_inputs, "puzzle_identifiers": current_puz}
-
-                # Single macro step processes the current causal sequence
-                _, step_logits, _, _ = self.inner(temp_carry, temp_batch, run_ar_generate=False)
-
-                next_token_logits = step_logits[:, -1:, :]
-                gen_logits_list.append(next_token_logits)
-
-                next_token = next_token_logits.argmax(dim=-1).to(torch.int32)
-                current_inputs = torch.cat([current_inputs, next_token], dim=1)
-                # puzzle_identifiers remains unmodified for the next step
-
-                finished = finished | (next_token.squeeze(-1) == self.config.eos_token_id)
-                if finished.all():
-                    remaining = max_resp_len - (_step + 1)
-                    if remaining > 0:
-                        pad_logit = torch.full((B, remaining, self.config.vocab_size), -10.0, dtype=next_token_logits.dtype, device=device)
-                        pad_logit[:, :, self.config.pad_token_id] = 10.0
-                        gen_logits_list.append(pad_logit)
-                    break
-
-            resp_logits = torch.cat(gen_logits_list, dim=1)
-            dummy_prompt_logits = torch.zeros((B, prompt_len, self.config.vocab_size), dtype=resp_logits.dtype, device=device)
-            logits = torch.cat([dummy_prompt_logits, resp_logits], dim=1)
-
-            # Execute one unrolled pass for matching telemetry metrics
-            new_inner_carry, _, (q_halt_logits, q_continue_logits), telemetry_metrics = self.inner(
-                new_inner_carry, new_current_data, run_ar_generate=False
-            )
-        else:
-            new_inner_carry, logits, (q_halt_logits, q_continue_logits), telemetry_metrics = self.inner(
-                new_inner_carry, new_current_data, run_ar_generate=False
-            )
+        # Single, clean forward pass over the full sequence iteratively! No AR loops.
+        new_inner_carry, logits, (q_halt_logits, q_continue_logits), telemetry_metrics = self.inner(
+            new_inner_carry, new_current_data, run_ar_generate=False
+        )
 
         outputs = {
             "logits": logits,
@@ -651,6 +565,7 @@ class TinyRecursiveReasoningModel_ACTV1(nn.Module):
             **telemetry_metrics,
         }
 
+        # MoE Metrics
         if self.config.use_moe:
             balance_loss, z_loss, max_load, switch_rate = self.inner.L_level.collect_moe_metrics(logits.device)
             batch_scale = float(logits.shape[0])
